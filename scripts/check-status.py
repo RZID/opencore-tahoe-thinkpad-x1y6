@@ -83,9 +83,8 @@ def main():
     print('.gpuRestart count:', len(reports))
     if reports:
         newest = reports[-1]
-        print('newest           :', time.strftime('%Y-%m-%d %H:%M:%S',
-                                                  time.localtime(os.path.getmtime(newest))),
-              os.path.basename(newest))
+        print('newest mtime     :', time.strftime('%Y-%m-%d %H:%M:%S',
+                                                  time.localtime(os.path.getmtime(newest))))
         print('mtime            :', int(os.path.getmtime(newest)))
 
 
