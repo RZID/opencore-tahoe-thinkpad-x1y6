@@ -1,0 +1,9 @@
+.DS_Store
+*.log
+*.swp
+*.bak
+config.plist.bak-*
+EFI/OC/opencore-*.txt
+tools/set_thermal
+tools/wake-wifi
+build/

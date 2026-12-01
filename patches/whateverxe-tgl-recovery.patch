@@ -1,0 +1,152 @@
+diff --git a/WhateverXe/kern_xe.cpp b/WhateverXe/kern_xe.cpp
+index 7385f27..c190ce7 100644
+--- a/WhateverXe/kern_xe.cpp
++++ b/WhateverXe/kern_xe.cpp
+@@ -350,6 +350,8 @@ static bool tglBlitDeferredSerialize(void *,void *,OSSerialize *serializer) {
+ namespace {
+ uint32_t tglRecoveryCalls {}, tglRecoveryReturns {};
+ uint64_t tglRecoveryRecords[16][16] {};
++uint32_t tglResetPollCalls {};
++uint64_t tglResetPollRecords[8][8] {};
+ TGLRecovery::StampOps tglRecoveryStamp {};
+ bool tglRecoverySerialize(void *,void *,OSSerialize *serializer) {
+ 	uint64_t data[2+16*16] {};
+@@ -362,6 +364,16 @@ bool tglRecoverySerialize(void *,void *,OSSerialize *serializer) {
+ 	auto out=OSData::withBytes(data,sizeof(data));if (!out) return false;
+ 	const bool ok=out->serialize(serializer);out->release();return ok;
+ }
++bool tglResetPollSerialize(void *,void *,OSSerialize *serializer) {
++	uint64_t data[1+8*8] {};
++	data[0]=__atomic_load_n(&tglResetPollCalls,__ATOMIC_ACQUIRE);
++	for (unsigned i=0;i<8;++i) {
++		if (__atomic_load_n(&tglResetPollRecords[i][7],__ATOMIC_ACQUIRE))
++			memcpy(data+1+i*8,tglResetPollRecords[i],sizeof(tglResetPollRecords[i]));
++	}
++	auto out=OSData::withBytes(data,sizeof(data));if (!out) return false;
++	const bool ok=out->serialize(serializer);out->release();return ok;
++}
+ }
+ 
+ void XE::wrapTGLRecovery(void *channel) {
+@@ -393,7 +405,18 @@ bool tglResetPoll(void *ring) {
+         uint64_t now(){uint64_t t,ns;clock_get_uptime(&t);absolutetime_to_nanoseconds(t,&ns);return ns;}
+         void delay(){IODelay(10);}
+     } io{TGLRecovery::field<volatile uint32_t *>(ring,0x50)};
+-    return TGLResetPoll::wait(io,TGLRecovery::field<uint32_t>(ring,0x70));
++    const uint32_t engine=TGLRecovery::field<uint8_t>(ring,0x40);
++    const uint32_t domain=TGLRecovery::field<uint32_t>(ring,0x70);
++    const uint32_t ctlReg=TGLRecovery::field<uint32_t>(ring,0x58);
++    uint64_t now {};clock_get_uptime(&now);
++    const auto n=__atomic_fetch_add(&tglResetPollCalls,1,__ATOMIC_RELAXED);
++    const bool ok=TGLResetPoll::wait(io,domain);
++    if (n<arrsize(tglResetPollRecords)) {
++        auto q=tglResetPollRecords[n];q[0]=0x504f4c4c;q[1]=n+1;q[2]=engine;q[3]=domain;
++        q[4]=ctlReg;q[5]=ok;q[6]=now;
++        __atomic_store_n(&q[7],1,__ATOMIC_RELEASE);
++    }
++    return ok;
+ }
+ __attribute__((naked,used)) void tglResetPollBridge() {
+     asm volatile(
+@@ -12978,6 +13001,24 @@ bool XE::processTGLAccelerator(KernelPatcher &patcher, size_t index, mach_vm_add
+ 					0x48,0x89,0xDF,0xE8,0xFD,0xF9,0xFF,0xFF,0x8B,0x93,0x78,0x01,0,0,0x48,0x8D,0x75,0xD8,0x4C,0x89,0xF7,0xB9,0x40,0x42,0x0F,0,
+ 					0xE8,0xC4,0x54,0xFF,0xFF,0x84,0xC0,0x74,0xA0,0xFF,0x83,0x7C,0x01,0,0,0xEB,0x98};
+ 				const uint8_t submitHead[] {0x55,0x48,0x89,0xE5,0x41,0x56,0x53,0x48,0x83,0xEC,0x10,0x48,0x8B,0x47,0x18,0xF6,0x80,0x78,0x0C,0,0,0x02};
++				// The donor treats an unacknowledged ring halt as "nothing to do":
++				// it drops forcewake, clears the engine flag and returns true without
++				// GDRST, processGPUReset or endReset. TGL Blit then stays disabled at
++				// RING_CTL 0x7000 and every later stamp times out. Keep the halt test
++				// but make its failure fall into the real reset at 0x43716.
++				const uint8_t haltAbort10[] {0x0f,0xba,0x24,0x08,0x0a,0x0f,0x82,0x98,0x00,0x00,0x00,0xbf,0x01,0x00,0x00,0x00};
++				const uint8_t haltAbort11[] {0x0f,0xba,0x24,0x08,0x0b,0x72,0x35,0xbf,0x01,0x00,0x00,0x00};
++				// The normal progress wait is 25000 x 100ms (2500s). When a ring is
++				// hung, the event machine never reaches the reset path and WindowServer
++				// is killed by its watchdog first. Bound it to 10 x 100ms (1s) so
++				// eventTimeout falls through to haltCommandStreamer/processGPUReset.
++				const uint8_t progressBailout[] {0x41,0x81,0xfe,0xa8,0x61,0x00,0x00};
++				const auto checkProgress=patcher.solveSymbol<mach_vm_address_t>(index,"__ZN12IGScheduler516checkForProgressE10IGHwCsType",address,size);
++				// The scheduler halt/resume polls are 10001 x 10ms (100s). Bound them
++				// as well, otherwise eventTimeout still stalls after checkForProgress.
++				const uint8_t schedulerWait[] {0xbb,0x11,0x27,0x00,0x00};
++				const auto haltStreamer=patcher.solveSymbol<mach_vm_address_t>(index,"__ZN11IGScheduler19haltCommandStreamerE10IGHwCsType",address,size);
++				const auto resumeStreamer=patcher.solveSymbol<mach_vm_address_t>(index,"__ZN11IGScheduler21resumeCommandStreamerE10IGHwCsType",address,size);
+ 				const auto submit=patcher.solveSymbol<mach_vm_address_t>(index,"__ZN18IGAccelFIFOChannel18submitStampCommandEv",address,size);
+ 				// hostOK already qualifies and routes this exact sleep entry. Call
+ 				// the routed entry, as the native E8 does, not the saved trampoline.
+@@ -12985,10 +13026,18 @@ bool XE::processTGLAccelerator(KernelPatcher &patcher, size_t index, mach_vm_add
+ 					patcher.solveSymbol<mach_vm_address_t>(index,recovery,address,size)==address+0x4CA1E &&
+ 					patcher.solveSymbol<mach_vm_address_t>(index,"__ZN20IGHardwareRingBuffer19resetGraphicsEngineEP17IGHardwareContext",address,size)==address+0x43576 &&
+ 					patcher.solveSymbol<mach_vm_address_t>(index,"__ZN12IGScheduler56resumeEv",address,size)==address+0x3906C &&
++					checkProgress==address+0x37f7e &&
++					!memcmp(reinterpret_cast<void *>(checkProgress+0xbd),progressBailout,sizeof(progressBailout)) &&
++					haltStreamer==address+0x56978 &&
++					!memcmp(reinterpret_cast<void *>(haltStreamer+0x58),schedulerWait,sizeof(schedulerWait)) &&
++					resumeStreamer==address+0x56a2e &&
++					!memcmp(reinterpret_cast<void *>(resumeStreamer+0x58),schedulerWait,sizeof(schedulerWait)) &&
+ 					!memcmp(reinterpret_cast<void *>(address+0x4CA1E),head,sizeof(head)) &&
+ 					!memcmp(reinterpret_cast<void *>(address+0x4CA5F),failedAndResume,sizeof(failedAndResume)) &&
+ 					!memcmp(reinterpret_cast<void *>(address+0x4CA4C),successDispatch,sizeof(successDispatch)) &&
+ 					!memcmp(reinterpret_cast<void *>(address+0x4CAD1),successPath,sizeof(successPath)) &&
++					!memcmp(reinterpret_cast<void *>(address+0x43673),haltAbort10,sizeof(haltAbort10)) &&
++					!memcmp(reinterpret_cast<void *>(address+0x436da),haltAbort11,sizeof(haltAbort11)) &&
+ 					!memcmp(reinterpret_cast<void *>(submit),submitHead,sizeof(submitHead));
+ 				patcher.clearError();
+ 				if (recoveryOK) {
+@@ -13006,12 +13055,33 @@ bool XE::processTGLAccelerator(KernelPatcher &patcher, size_t index, mach_vm_add
+ 					if(recoveryOK) {
+ 						tglResetPollSuccess=address+0x437dd;tglResetPollFailure=address+0x4374c;
+ 						uint8_t branch[5]{0xe9};const auto relative=static_cast<int32_t>(delta);memcpy(branch+1,&relative,4);
++						// The halt-failure blocks at 0x4367e / 0x436e1 now continue at
++						// the real GDRST branch 0x43716 instead of returning without a
++						// reset. The register state at both fault points matches the
++						// acknowledged-halt path, so the GDRST code runs unmodified.
++						uint8_t gdrstHalt10[5]{0xe9};const auto gdrst10=static_cast<int32_t>((address+0x43716)-(address+0x4367e + 5));memcpy(gdrstHalt10+1,&gdrst10,4);
++						uint8_t gdrstHalt11[5]{0xe9};const auto gdrst11=static_cast<int32_t>((address+0x43716)-(address+0x436e1 + 5));memcpy(gdrstHalt11+1,&gdrst11,4);
++						uint8_t progressBailoutFast[7]{0x41,0x81,0xfe,0x0a,0x00,0x00,0x00};
++						uint8_t schedulerWaitFast[5]{0xbb,0x0a,0x00,0x00,0x00};
++						patcher.clearError();
+ 						patcher.routeBlock(address+0x4377e,branch,sizeof(branch));
+-						recoveryOK=patcher.getError()==KernelPatcher::Error::NoError && !memcmp(reinterpret_cast<void *>(address+0x4377e),branch,sizeof(branch));
++						patcher.routeBlock(address+0x4367e,gdrstHalt10,sizeof(gdrstHalt10));
++						patcher.routeBlock(address+0x436e1,gdrstHalt11,sizeof(gdrstHalt11));
++						patcher.routeBlock(checkProgress+0xbd,progressBailoutFast,sizeof(progressBailoutFast));
++						patcher.routeBlock(haltStreamer+0x58,schedulerWaitFast,sizeof(schedulerWaitFast));
++						patcher.routeBlock(resumeStreamer+0x58,schedulerWaitFast,sizeof(schedulerWaitFast));
++						recoveryOK=patcher.getError()==KernelPatcher::Error::NoError &&
++							!memcmp(reinterpret_cast<void *>(address+0x4377e),branch,sizeof(branch)) &&
++							!memcmp(reinterpret_cast<void *>(address+0x4367e),gdrstHalt10,sizeof(gdrstHalt10)) &&
++							!memcmp(reinterpret_cast<void *>(address+0x436e1),gdrstHalt11,sizeof(gdrstHalt11)) &&
++							!memcmp(reinterpret_cast<void *>(checkProgress+0xbd),progressBailoutFast,sizeof(progressBailoutFast)) &&
++							!memcmp(reinterpret_cast<void *>(haltStreamer+0x58),schedulerWaitFast,sizeof(schedulerWaitFast)) &&
++							!memcmp(reinterpret_cast<void *>(resumeStreamer+0x58),schedulerWaitFast,sizeof(schedulerWaitFast));
+ 					}
+ 					patcher.clearError();
+ 				}
+ 				IORegistryEntry::getRegistryRoot()->setProperty("TGLResetDomainPollReady",recoveryOK);
++				IORegistryEntry::getRegistryRoot()->setProperty("TGLProgressBailoutReady",recoveryOK);
+ 				if (recoveryOK) {
+ 					tglRecoveryStamp={reinterpret_cast<TGLRecovery::SubmitStamp>(submit),reinterpret_cast<TGLRecovery::WaitStamp>(address+0x41FE4)};
+ 					KernelPatcher::RouteRequest hook[] {{recovery,wrapTGLRecovery,orgTGLRecovery}};
+@@ -13020,6 +13090,9 @@ bool XE::processTGLAccelerator(KernelPatcher &patcher, size_t index, mach_vm_add
+ 				if (recoveryOK) if (auto live=OSSerializer::forTarget(nullptr,tglRecoverySerialize)) {
+ 					IORegistryEntry::getRegistryRoot()->setProperty("TGLRecoveryLive",live);live->release();
+ 				}
++				if (recoveryOK) if (auto live=OSSerializer::forTarget(nullptr,tglResetPollSerialize)) {
++					IORegistryEntry::getRegistryRoot()->setProperty("TGLResetPollLive",live);live->release();
++				}
+ 			}
+ 			IORegistryEntry::getRegistryRoot()->setProperty("TGLRecoverySinglePassRequested",recoveryRequested);
+ 			IORegistryEntry::getRegistryRoot()->setProperty("TGLRecoverySinglePassReady",recoveryRequested && recoveryOK);
+diff --git a/tests/tgl_recovery_adapter.py b/tests/tgl_recovery_adapter.py
+index 4130a6d..fa7edf1 100644
+--- a/tests/tgl_recovery_adapter.py
++++ b/tests/tgl_recovery_adapter.py
+@@ -32,6 +32,8 @@ struct XE{
+ };
+ static uint32_t tglRecoveryCalls{},tglRecoveryReturns{};
+ static uint64_t tglRecoveryRecords[16][16]{};
++static uint32_t tglResetPollCalls{};
++static uint64_t tglResetPollRecords[8][8]{};
+ static TGLRecovery::StampOps tglRecoveryStamp{};
+ BODIES
+ struct KernelPatcher {
