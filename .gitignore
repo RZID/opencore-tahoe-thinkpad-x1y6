@@ -7,3 +7,6 @@ EFI/OC/opencore-*.txt
 tools/set_thermal
 tools/wake-wifi
 build/
+
+__pycache__/
+*.pyc
